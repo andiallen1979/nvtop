@@ -397,6 +397,9 @@ int main(int argc, char **argv) {
     case KEY_LEFT:
     case 'l':
     case KEY_RIGHT:
+    case KEY_PPAGE:
+    case KEY_NPAGE:
+    case KEY_HOME:
     case KEY_ENTER:
     case '\n':
       interface_key(input_char, interface);

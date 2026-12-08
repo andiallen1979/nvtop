@@ -1660,6 +1660,10 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
   struct gpu_info *device;
   unsigned dev_id = 0;
 
+  // Keep the historical view anchored as new samples arrive.
+  if (interface->history_offset > 0)
+    interface->history_offset++;
+
   list_for_each_entry(device, devices, list) {
     unsigned data_index = 0;
     for (enum plot_information info = plot_gpu_rate; info < plot_information_count; ++info) {
@@ -1791,17 +1795,21 @@ static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface
         case plot_information_count:
           break;
         }
-        // Copy the data
+        // Copy the data from the selected historical position.
         unsigned data_in_ring = interface_ring_buffer_data_stored(&interface->saved_data_ring, dev_id, data_ring_index);
+        unsigned samples_available =
+            data_in_ring > interface->history_offset ? data_in_ring - interface->history_offset : 0;
         if (interface->options.plot_left_to_right) {
-          for (unsigned j = 0; j < data_in_ring && j < max_data_to_copy; ++j) {
+          for (unsigned j = 0; j < samples_available && j < max_data_to_copy; ++j) {
             data_split[j][in_processing] =
-                interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index, data_in_ring - j - 1);
+                interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index,
+                                          data_in_ring - interface->history_offset - j - 1);
           }
         } else {
-          for (unsigned j = 0; j < data_in_ring && j < max_data_to_copy; ++j) {
+          for (unsigned j = 0; j < samples_available && j < max_data_to_copy; ++j) {
             data_split[max_data_to_copy - j - 1][in_processing] =
-                interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index, data_in_ring - j - 1);
+                interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index,
+                                          data_in_ring - interface->history_offset - j - 1);
           }
         }
         data_ring_index++;
@@ -1812,7 +1820,73 @@ static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface
   return total_to_draw;
 }
 
+static unsigned max_history_offset(const struct nvtop_interface *interface) {
+  unsigned available_history = 0;
+  bool have_series = false;
+
+  // Use the shortest available history across all plotted GPUs and metrics.
+  for (unsigned plot_id = 0; plot_id < interface->num_plots; ++plot_id) {
+    const struct plot_window *plot_win = &interface->plots[plot_id];
+
+    for (unsigned i = 0; i < plot_win->num_devices_to_plot; ++i) {
+      unsigned dev_id = plot_win->devices_ids[i];
+      plot_info_to_draw to_draw = interface->options.gpu_specific_opts[dev_id].to_draw;
+      unsigned data_ring_index = 0;
+
+      for (enum plot_information info = plot_gpu_rate; info < plot_information_count; ++info) {
+        if (plot_isset_draw_info(info, to_draw)) {
+          unsigned stored =
+              interface_ring_buffer_data_stored(&interface->saved_data_ring, dev_id, data_ring_index);
+          unsigned series_history = stored > 0 ? stored - 1 : 0;
+
+          if (!have_series || series_history < available_history)
+            available_history = series_history;
+
+          have_series = true;
+          data_ring_index++;
+        }
+      }
+    }
+  }
+
+  return have_series ? available_history : 0;
+}
+
+static unsigned plot_history_page_size(const struct nvtop_interface *interface) {
+  unsigned smallest_page = 0;
+  bool have_plot = false;
+
+  // Use the narrowest graph page so all plots move by a synchronized amount.
+  for (unsigned plot_id = 0; plot_id < interface->num_plots; ++plot_id) {
+    const struct plot_window *plot_win = &interface->plots[plot_id];
+    unsigned total_to_draw = 0;
+
+    for (unsigned i = 0; i < plot_win->num_devices_to_plot; ++i) {
+      unsigned dev_id = plot_win->devices_ids[i];
+      plot_info_to_draw to_draw = interface->options.gpu_specific_opts[dev_id].to_draw;
+      total_to_draw += plot_count_draw_info(to_draw);
+    }
+
+    if (total_to_draw == 0)
+      continue;
+
+    unsigned page_size = (unsigned)(plot_win->num_data / total_to_draw);
+    if (page_size == 0)
+      page_size = 1;
+
+    if (!have_plot || page_size < smallest_page)
+      smallest_page = page_size;
+
+    have_plot = true;
+  }
+
+  return have_plot ? smallest_page : 1;
+}
+
 static void draw_plots(struct nvtop_interface *interface) {
+  unsigned available_history = max_history_offset(interface);
+  if (interface->history_offset > available_history)
+    interface->history_offset = available_history;
   for (unsigned plot_id = 0; plot_id < interface->num_plots; ++plot_id) {
     werase(interface->plots[plot_id].plot_window);
 
@@ -1910,6 +1984,33 @@ void interface_key(int keyId, struct nvtop_interface *interface) {
       interface->process.option_window.state = nvtop_option_state_sort_by;
       interface->process.option_window.selected_row = 0;
     }
+    break;
+  case KEY_PPAGE:
+    if (interface->process.option_window.state == nvtop_option_state_hidden) {
+      unsigned available_history = max_history_offset(interface);
+      unsigned page_size = plot_history_page_size(interface);
+
+      if (interface->history_offset > available_history)
+        interface->history_offset = available_history;
+
+      if (page_size >= available_history - interface->history_offset)
+        interface->history_offset = available_history;
+      else
+        interface->history_offset += page_size;
+    }
+    break;
+  case KEY_NPAGE:
+    if (interface->process.option_window.state == nvtop_option_state_hidden) {
+      unsigned page_size = plot_history_page_size(interface);
+      if (interface->history_offset > page_size)
+        interface->history_offset -= page_size;
+      else
+        interface->history_offset = 0;
+    }
+    break;
+  case KEY_HOME:
+    if (interface->process.option_window.state == nvtop_option_state_hidden)
+      interface->history_offset = 0;
     break;
   case 'l':
   case KEY_RIGHT:

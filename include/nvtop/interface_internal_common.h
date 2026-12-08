@@ -133,6 +133,7 @@ struct nvtop_interface {
   WINDOW *shortcut_window;
   unsigned num_plots;
   struct plot_window *plots;
+  unsigned history_offset; // Samples behind the live edge
   interface_ring_buffer saved_data_ring;
   struct setup_window setup_win;
 };
